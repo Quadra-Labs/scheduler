@@ -1,7 +1,12 @@
 node_modules
 dist
 *.log
+*.tsbuildinfo
 
 # Local secrets / config (incl. .env.bak) — keep .env.example tracked.
 .env*
 !.env.example
+
+# Local-only working tests. Repo policy: tests are working tools, never committed and never wired
+# into package.json. See data/, agent/ and evaluation-engine/, which track none either.
+test/
