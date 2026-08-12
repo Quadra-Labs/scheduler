@@ -100,6 +100,13 @@ export function makeRelayerServer(deps: ServerDeps): Server {
                 armed: s.armed,
                 counters: s.counters,
                 lastReconcileAt: s.lastReconcileAt ?? null,
+                // How competitions are being found RIGHT NOW. `chain-scan` means the discovery
+                // horizon is in force — by configuration or because the index is down — and an
+                // armed entry with `via: 'event'` is then held by memory alone. Reported rather
+                // than left to be inferred, because "armed but never reconciled" is invisible
+                // otherwise and is exactly what a restart silently loses (BUGS.md 43).
+                discovery: s.discovery,
+                lastIndexSyncAt: s.lastIndexSyncAt ?? null,
                 // Surfaced, never acted on: `cancel()` refunds the stakes and that is a person's
                 // call. Each entry carries the timestamp it becomes permissionless.
                 needsCancel: s.needsCancel,

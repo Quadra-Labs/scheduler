@@ -55,6 +55,17 @@ export interface RelayerConfig {
     readonly engineToken: string | undefined;
     readonly engineTimeoutMs: number;
 
+    // --- the competition index (discovery only, never settlement) --------------------------------
+    /**
+     * `competition-engine`'s base URL, or undefined to discover competitions by chain scan alone.
+     *
+     * Unset is legal and is the pre-existing behaviour, but it carries a horizon: a competition
+     * resolving further out than `reconcileLookbackBlocks` is held only by an in-memory timer and
+     * is settled by nothing after a restart. See `indexClient.ts` and BUGS.md 43.
+     */
+    readonly competitionEngineUrl: string | undefined;
+    readonly competitionEngineTimeoutMs: number;
+
     // --- scheduling ------------------------------------------------------------------------------
     readonly settleDelaySecs: number;
     readonly settleRetrySecs: number;
@@ -235,6 +246,14 @@ export function loadRelayerConfig(): ConfigResult {
         engineUrl: (env('ENGINE_URL') || DEFAULT_ENGINE_URL).replace(/\/+$/, ''),
         engineToken: env('ENGINE_TOKEN') || undefined,
         engineTimeoutMs: num('ENGINE_TIMEOUT_MS', 30_000),
+
+        // OPTIONAL, and absent is not a problem — it degrades to the bounded chain scan, which is
+        // what this process did before it existed. Setting it removes the discovery horizon
+        // described in `indexClient.ts`: the index scans from the deploy block, so a competition
+        // resolving further out than RECONCILE_LOOKBACK_BLOCKS survives a restart. (BUGS.md 43.)
+        competitionEngineUrl:
+            (env('COMPETITION_ENGINE_URL') || '').replace(/\/+$/, '') || undefined,
+        competitionEngineTimeoutMs: num('COMPETITION_ENGINE_TIMEOUT_MS', 10_000),
 
         settleDelaySecs: num('SETTLE_DELAY_SECS', 150),
         settleRetrySecs: num('SETTLE_RETRY_SECS', 20),

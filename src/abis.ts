@@ -45,9 +45,9 @@ export const jobEscrowAbi = parseAbi([
     // --- events ---
     'event JobPaid(bytes32 indexed jobId, address indexed user, address indexed agent, string evaluatorId, uint256 cost, uint64 deliveryDeadline, uint64 lifetimeEnd, bytes userPubKey, bytes params)',
     'event Delivered(bytes32 indexed jobId, address indexed agent, bytes32 ciphertextHash)',
-    // The two terminal signals. `JobNotDelivered` is the one that matters most here: a refund sets
-    // `scored = true`, so a job that was refunded can never be scored and an armed timer for it is
-    // pure waste. Watching for it cancels the timer instead of discovering it as a revert.
+    // The two finishing signals. `JobScored` is terminal outright; `JobNotDelivered` is only
+    // terminal for a job that was never delivered, since a refund writes `scored = true` in that
+    // case alone. The relayer re-reads the job to tell them apart (BUGS.md 42).
     'event JobScored(bytes32 indexed jobId, address indexed agent, uint8 score, bytes32 receiptHash)',
     'event JobNotDelivered(bytes32 indexed jobId, address indexed agent, address indexed user, uint256 refundAmount)',
 

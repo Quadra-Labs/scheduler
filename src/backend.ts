@@ -82,9 +82,10 @@ export interface SettlementBackend {
 /**
  * Contract errors that mean the work is already done.
  *
- * `AlreadyScored` covers a case worth stating: `refundNotDelivered` sets `scored = true` and writes
- * a zero to the Passport, so a job the buyer refunded reads as scored forever. That is a finished
- * job, not a failure — see BUGS.md 42 for why the refund can win that race at all.
+ * `AlreadyScored` covers a case worth stating: an UNDELIVERED job that was refunded has already had
+ * its zero written by `refundNotDelivered`, so it reads as scored forever. That is a finished job,
+ * not a failure. A DELIVERED job that was refunded does not reach here at all — it stays scorable
+ * on purpose, so its real verdict can still land. See BUGS.md 42.
  */
 export const TERMINAL_ERRORS = new Set([
     'AlreadyScored',

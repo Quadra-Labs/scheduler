@@ -30,6 +30,7 @@ import { keccak256, toHex, type Address, type Hex } from 'viem';
 import type { AttemptResult, Outcome, PauseReason, SettlementBackend } from './backend.js';
 import { CANCEL_WINDOW_SECS } from './abis.js';
 import type { CompetitionState, JobState, RelayerChain } from './chain.js';
+import type { CompetitionIndexClient } from './indexClient.js';
 import { makeScheduler, type Armed, type Verdict } from './schedule.js';
 
 /**
@@ -76,6 +77,12 @@ const RETRYABLE_OUTCOMES = new Set<Outcome>([
 export interface RelayerDeps {
     readonly chain: RelayerChain;
     readonly backend: SettlementBackend;
+    /**
+     * The competition index, used for DISCOVERY only — never for settlement, which always reads the
+     * chain. Absent means competitions are found by the bounded chain scan alone, which is the
+     * behaviour this process had before and carries the horizon BUGS.md 43 describes.
+     */
+    readonly competitionIndex?: CompetitionIndexClient;
     readonly settleDelaySecs: number;
     readonly settleRetrySecs: number;
     readonly settleMaxAttempts: number;
@@ -95,6 +102,11 @@ export interface RelayerStatus {
         readonly dueAt: number;
         readonly attempts: number;
         readonly waits: number;
+        /**
+         * How this subject was found. `event` means an in-memory timer is the ONLY thing holding
+         * it — the state a restart destroys — so it is worth being able to see rather than infer.
+         */
+        readonly via: 'event' | 'sweep' | 'reconcile';
     }[];
     readonly relayed: readonly RelayedRecord[];
     readonly counters: {
@@ -103,8 +115,17 @@ export interface RelayerStatus {
         readonly reconcile: number;
         readonly relayed: number;
         readonly gaveUp: number;
+        /** Successful reads of the competition index, as opposed to chain-scan passes. */
+        readonly indexSweep: number;
     };
     readonly lastReconcileAt: number | undefined;
+    /**
+     * Whether competitions are currently discovered from the index or by the bounded chain scan.
+     * `chain-scan` means the horizon is in force, whether by configuration or by an outage.
+     */
+    readonly discovery: 'index' | 'chain-scan';
+    /** When the index last answered. Undefined if it never has. */
+    readonly lastIndexSyncAt: number | undefined;
     readonly needsCancel: readonly RelayedRecord[];
 }
 
@@ -131,13 +152,17 @@ export function makeRelayer(deps: RelayerDeps): RunningRelayer {
         log,
     });
 
-    const armed = new Map<Hex, { kind: SubjectKind; handle: Armed }>();
+    const armed = new Map<
+        Hex,
+        { kind: SubjectKind; handle: Armed; via: 'event' | 'sweep' | 'reconcile' }
+    >();
     const inflight = new Set<Hex>();
     const ledger = new Map<Hex, RelayedRecord>();
-    const counters = { event: 0, sweep: 0, reconcile: 0, relayed: 0, gaveUp: 0 };
+    const counters = { event: 0, sweep: 0, reconcile: 0, relayed: 0, gaveUp: 0, indexSweep: 0 };
 
     let paused: PauseReason | undefined;
     let lastReconcileAt: number | undefined;
+    let lastIndexSyncAt: number | undefined;
     let sweepTimer: ReturnType<typeof setInterval> | undefined;
     let unwatch: (() => void)[] = [];
     let stopped = false;
@@ -347,7 +372,60 @@ export function makeRelayer(deps: RelayerDeps): RunningRelayer {
                 record(subjectId, kind, dueAt, 'gave_up', { attempts, reason: lastReason });
             },
         );
-        armed.set(subjectId, { kind, handle });
+        armed.set(subjectId, { kind, handle, via });
+    }
+
+    /** Cancel a job's armed timer and record it as work somebody else finished. */
+    function finishJob(jobId: Hex, reason: string): void {
+        const entry = armed.get(jobId);
+        if (entry === undefined) return;
+        entry.handle.cancel();
+        armed.delete(jobId);
+        record(jobId, 'job', entry.handle.dueAt, 'already_terminal', { reason });
+    }
+
+    /**
+     * Arm every unsettled competition the INDEX knows about, rather than only those whose creation
+     * log is still inside the rolling lookback.
+     *
+     * This is the discovery leg that has no horizon: `competition-engine` indexes from the deploy
+     * block and reports `settled` / `cancelled` as live reads, so a competition resolving days out
+     * is still found after a restart. Returns false when the index could not be reached, which is
+     * the caller's signal to fall back to the chain scan rather than to discover nothing.
+     */
+    async function armCompetitionsFromIndex(via: 'sweep' | 'reconcile'): Promise<boolean> {
+        const index = deps.competitionIndex;
+        if (index === undefined) return false;
+        try {
+            const rows = await index.list();
+            let open = 0;
+            for (const row of rows) {
+                if (row.settled || row.cancelled) continue;
+                open += 1;
+                if (isBusyOrDone(row.id)) continue;
+                // No follow-up `getCompetition` here: the index already read `settled`/`cancelled`
+                // live, and `precheck` re-reads the whole state at attempt time anyway. Adding a
+                // read per row would make a large index cost a request storm on every sweep.
+                arm(row.id, 'competition', row.dueAtSecs, via);
+            }
+            lastIndexSyncAt = nowSecs();
+            counters.indexSweep += 1;
+            log(
+                `[relayer] index ${via}: ${open} unsettled of ${rows.length} competition(s) from ` +
+                    `${index.baseUrl}; ${armed.size} armed`,
+            );
+            return true;
+        } catch (err) {
+            const why =
+                err instanceof Error ? (err.message.split('\n')[0] ?? err.message) : String(err);
+            // LOUD. Falling back is correct, but silently falling back would hide that the horizon
+            // is back — which is the exact condition that loses a long competition on a restart.
+            log(
+                `[relayer] competition index unreachable (${why}); falling back to the bounded ` +
+                    `chain scan, which cannot see past ${deps.reconcileLookbackBlocks} blocks`,
+            );
+            return false;
+        }
     }
 
     /** Arm a job discovered by id, reading its due time and its preconditions from the chain. */
@@ -374,18 +452,27 @@ export function makeRelayer(deps: RelayerDeps): RunningRelayer {
             const jobs = await deps.chain.recentDeliveredJobs(deps.reconcileLookbackBlocks);
             for (const job of jobs) await armJob(job.jobId, 'reconcile');
 
-            const comps = await deps.chain.recentCompetitions(deps.reconcileLookbackBlocks);
-            for (const c of comps) {
-                if (isBusyOrDone(c.competitionId)) continue;
-                const state = await deps.chain.getCompetition(c.competitionId);
-                if (!state.exists || state.settled || state.cancelled) continue;
-                arm(c.competitionId, 'competition', Number(state.resolveAt), 'reconcile');
+            // Index first, chain scan as the fallback. Jobs keep the rolling window on purpose:
+            // they are numerous and short-lived, so a scan from the deploy block would grow without
+            // bound for no gain. Competitions are neither.
+            const fromIndex = await armCompetitionsFromIndex('reconcile');
+            let comps: readonly { competitionId: Hex }[] = [];
+            if (!fromIndex) {
+                comps = await deps.chain.recentCompetitions(deps.reconcileLookbackBlocks);
+                for (const c of comps) {
+                    if (isBusyOrDone(c.competitionId)) continue;
+                    const state = await deps.chain.getCompetition(c.competitionId);
+                    if (!state.exists || state.settled || state.cancelled) continue;
+                    arm(c.competitionId, 'competition', Number(state.resolveAt), 'reconcile');
+                }
             }
 
             lastReconcileAt = nowSecs();
             log(
-                `[relayer] reconciled ${jobs.length} delivered job(s) and ${comps.length} competition(s) ` +
-                    `from the last ${deps.reconcileLookbackBlocks} blocks; ${armed.size} armed`,
+                `[relayer] reconciled ${jobs.length} delivered job(s) from the last ` +
+                    `${deps.reconcileLookbackBlocks} blocks` +
+                    (fromIndex ? '' : ` and ${comps.length} competition(s) from the same window`) +
+                    `; ${armed.size} armed`,
             );
         } catch (err) {
             if (stopped) return;
@@ -426,12 +513,14 @@ export function makeRelayer(deps: RelayerDeps): RunningRelayer {
             const jobs = await deps.chain.recentDeliveredJobs(deps.reconcileLookbackBlocks);
             for (const job of jobs) await armJob(job.jobId, 'sweep');
 
-            const comps = await deps.chain.recentCompetitions(deps.reconcileLookbackBlocks);
-            for (const c of comps) {
-                if (isBusyOrDone(c.competitionId)) continue;
-                const state = await deps.chain.getCompetition(c.competitionId);
-                if (!state.exists || state.settled || state.cancelled) continue;
-                arm(c.competitionId, 'competition', Number(state.resolveAt), 'sweep');
+            if (!(await armCompetitionsFromIndex('sweep'))) {
+                const comps = await deps.chain.recentCompetitions(deps.reconcileLookbackBlocks);
+                for (const c of comps) {
+                    if (isBusyOrDone(c.competitionId)) continue;
+                    const state = await deps.chain.getCompetition(c.competitionId);
+                    if (!state.exists || state.settled || state.cancelled) continue;
+                    arm(c.competitionId, 'competition', Number(state.resolveAt), 'sweep');
+                }
             }
             lastReconcileAt = nowSecs();
         } catch (err) {
@@ -478,11 +567,39 @@ export function makeRelayer(deps: RelayerDeps): RunningRelayer {
                 deps.chain.onJobFinished((jobId, why) => {
                     const entry = armed.get(jobId);
                     if (entry === undefined) return;
-                    entry.handle.cancel();
-                    armed.delete(jobId);
-                    record(jobId, 'job', entry.handle.dueAt, 'already_terminal', {
-                        reason: why === 'refunded' ? 'refunded before scoring' : 'scored elsewhere',
-                    });
+
+                    // A REFUND IS NO LONGER TERMINAL BY ITSELF. `refundNotDelivered` writes the
+                    // mandatory zero and `scored = true` only when NOTHING was delivered; a job
+                    // that was delivered and refunded anyway (the buyer won the race, or intake
+                    // rejected the delivery) stays scorable, and the settlement layer still owes it
+                    // a real verdict and a receipt at `lifetimeEnd`. Cancelling the timer here
+                    // would drop that permanently — and non-retryably, since `already_terminal` is
+                    // never re-armed and the creation log falls below the sweep floor.
+                    if (why === 'refunded') {
+                        void deps.chain
+                            .getJob(jobId)
+                            .then((job) => {
+                                if (!job.scored && job.delivered) {
+                                    log(
+                                        `[relayer] job ${jobId} was refunded but IS delivered and ` +
+                                            `unscored; keeping the timer armed for its real score`,
+                                    );
+                                    return;
+                                }
+                                finishJob(jobId, 'refunded before scoring');
+                            })
+                            .catch(() => {
+                                // The read is what tells the two cases apart, so a failed read must
+                                // not silently pick one. Keeping the timer costs one attempt that
+                                // `precheck` then no-ops; cancelling could lose a score for good.
+                                log(
+                                    `[relayer] could not read job ${jobId} after its refund; ` +
+                                        `leaving the timer armed rather than guessing`,
+                                );
+                            });
+                        return;
+                    }
+                    finishJob(jobId, 'scored elsewhere');
                 }),
                 deps.chain.onCompetitionFinished((competitionId, why) => {
                     const entry = armed.get(competitionId);
@@ -520,10 +637,19 @@ export function makeRelayer(deps: RelayerDeps): RunningRelayer {
                     dueAt: entry.handle.dueAt,
                     attempts: entry.handle.attempts,
                     waits: entry.handle.waits,
+                    via: entry.via,
                 })),
                 relayed: [...ledger.values()],
                 counters: { ...counters },
                 lastReconcileAt,
+                // Reports what is TRUE right now, not what was configured: an index that is
+                // configured but unreachable reads as `chain-scan`, because that is the discovery
+                // actually in force and the horizon is actually back.
+                discovery:
+                    deps.competitionIndex !== undefined && lastIndexSyncAt !== undefined
+                        ? ('index' as const)
+                        : ('chain-scan' as const),
+                lastIndexSyncAt,
                 needsCancel: [...ledger.values()].filter((r) => r.outcome === 'needs_cancel'),
             };
         },

@@ -48,6 +48,11 @@ export {
     type EngineClient,
     type EngineKind,
 } from './engineClient.js';
+export {
+    makeCompetitionIndexClient,
+    type CompetitionIndexClient,
+    type IndexedCompetition,
+} from './indexClient.js';
 export { makeScheduler, type Scheduler, type Verdict } from './schedule.js';
 export {
     makeRelayer,
@@ -70,6 +75,7 @@ import { explainProblems, loadRelayerConfig } from './config.js';
 import { makeEip712Backend } from './eip712Backend.js';
 import { makeEngineClient } from './engineClient.js';
 import { makeFccBackend } from './fccBackend.js';
+import { makeCompetitionIndexClient } from './indexClient.js';
 import { makeKeyWatch, isPrivateUrl } from './keyWatch.js';
 import { installNetPolicy } from './net.js';
 import { makeRelayer } from './relayer.js';
@@ -153,9 +159,34 @@ async function main(): Promise<void> {
         );
     }
 
+    // The competition index is a DISCOVERY source, and its absence is a real limitation rather
+    // than a preference — so it is stated at boot, in the units that make it actionable. Coston2
+    // blocks are ~1.7s, so the default 5000 is under three hours and a tighter local setting can be
+    // minutes. A competition resolving past that horizon is held only by an in-memory timer.
+    const competitionIndex =
+        config.competitionEngineUrl === undefined
+            ? undefined
+            : makeCompetitionIndexClient({
+                  baseUrl: config.competitionEngineUrl,
+                  timeoutMs: config.competitionEngineTimeoutMs,
+              });
+    if (competitionIndex === undefined) {
+        const horizonMins = Math.round((Number(config.reconcileLookbackBlocks) * 1.7) / 60);
+        console.warn(
+            `[relayer] WARNING no COMPETITION_ENGINE_URL: competitions are discovered by a chain ` +
+                `scan bounded to RECONCILE_LOOKBACK_BLOCKS=${config.reconcileLookbackBlocks} ` +
+                `(roughly ${horizonMins} minutes of Coston2). A competition resolving further out ` +
+                `than that is held only by an in-memory timer and is settled by NOTHING after a ` +
+                `restart. Set COMPETITION_ENGINE_URL to remove the horizon.`,
+        );
+    } else {
+        console.log(`[relayer] competition discovery: ${competitionIndex.baseUrl}/competitions`);
+    }
+
     const relayer = makeRelayer({
         chain,
         backend,
+        ...(competitionIndex === undefined ? {} : { competitionIndex }),
         settleDelaySecs: config.settleDelaySecs,
         settleRetrySecs: config.settleRetrySecs,
         settleMaxAttempts: config.settleMaxAttempts,

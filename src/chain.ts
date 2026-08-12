@@ -647,9 +647,11 @@ export function makeRelayerChain(config: RelayerChainConfig): RelayerChain {
         },
 
         onJobFinished(handler) {
-            // `JobNotDelivered` is the one that earns this watcher. A buyer's refund sets
-            // `scored = true`, so the job can never be scored afterwards — without this the armed
-            // timer survives to its due time and discovers that as an `AlreadyScored` revert.
+            // `JobNotDelivered` is the one that earns this watcher — but it is NOT terminal on its
+            // own. A refund sets `scored = true` only when nothing was delivered; a delivered job
+            // that is refunded anyway stays scorable and still owes a receipt. The relayer reads
+            // the job before deciding, so the timer is cancelled for the first case and kept for
+            // the second. See BUGS.md 42.
             return watchTerminal(
                 config.jobEscrow,
                 jobEscrowAbi,

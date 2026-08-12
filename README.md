@@ -63,6 +63,22 @@ discipline for the same reason, with a gRPC stream and a poll. The Flare referen
 a one-shot boot reconcile and no watchers, so anything delivered after it started was never settled
 by it.
 
+**Competitions get a third leg, and it is the one without a horizon.** The block scan is bounded by
+`RECONCILE_LOOKBACK_BLOCKS` — a rolling window measured back from the head — so a competition
+resolving further out than that is held by an in-memory timer alone, and a restart destroys the
+timer while the creation log has already fallen below the floor. Nothing looks for it again: the
+prize and every stake sit until `cancel` becomes permissionless three days after `resolveAt`, which
+refunds rather than settles, so the agents that did the work are never paid and no receipt is
+published. A six-hour competition reaches this, and a six-hour competition is the demo shape.
+
+Set `COMPETITION_ENGINE_URL` and the relayer arms from `competition-engine`'s index instead, which
+scans from the deploy block and reports `settled` / `cancelled` / `endsAt` as live contract reads.
+Discovery only — every settlement still reads the chain, so a stale index can delay work but cannot
+cause a wrong settlement. If the index is unreachable the relayer falls back to the block scan and
+says so loudly; `GET /status` reports `discovery: "index" | "chain-scan"` and each armed entry
+carries the leg that found it, so `via: "event"` (memory alone) is visible rather than inferred.
+Leaving it unset keeps the old behaviour and warns at boot with the horizon in minutes.
+
 **The first attempt is expected to fail.** FTSO anchor rounds finalize every 90 seconds and the DA
 layer trails by roughly two rounds, so a settlement built at the exact due instant asks for an
 oracle round that does not exist yet. `SETTLE_DELAY_SECS` (150) covers most of that and the retry
@@ -182,6 +198,7 @@ thirty times at a fee each, and the relay waits for its receipt.
 | `src/schedule.ts`                            | Timers, and the two-counter retry budget.                                     |
 | `src/chain.ts`                               | Reads, watchers, log-window discovery, and writes under a nonce lock.         |
 | `src/engineClient.ts`                        | The enclave's HTTP surface, and the settlement argument tuples.               |
+| `src/indexClient.ts`                         | competition-engine's index, read for discovery past the block-scan horizon.  |
 | `src/eip712Backend.ts` / `src/fccBackend.ts` | The two settlement paths.                                                     |
 | `src/keyWatch.ts` / `src/register.ts`        | The supervisor.                                                               |
 | `src/abis.ts`                                | Hand-written contract slices. Checked against `contracts/abi/*.json` locally. |
